@@ -10,18 +10,23 @@ CALL_LOG=$(mktemp "${TMPDIR:-/tmp}/wt-test-log-XXXXXX")
 log_call() { echo "$*" >> "$CALL_LOG"; }
 
 # --- Default mocks (minimal: log + succeed) ---
+# reset_mocks restores these before every test, since a test-local override
+# is a global function redefinition that would otherwise outlive the test.
 
-wt()     { log_call "wt" "$@"; }
-pi()     { log_call "pi" "$@"; }
-claude()  { log_call "claude" "$@"; }
-opencode() { log_call "opencode" "$@"; }
-git()    { log_call "git" "$@"; }
-gh()     { log_call "gh" "$@"; }
-herdr()  { log_call "herdr" "$@"; }
-cmux()   { log_call "cmux" "$@"; }
-zellij() { log_call "zellij" "$@"; }
-tmux()   { log_call "tmux" "$@"; }
-jq()     { command jq "$@"; }
+reset_mocks() {
+  wt()     { log_call "wt" "$@"; }
+  pi()     { log_call "pi" "$@"; }
+  claude()  { log_call "claude" "$@"; }
+  opencode() { log_call "opencode" "$@"; }
+  git()    { log_call "git" "$@"; [[ "$*" == *"show-ref"* ]] && return 1; return 0; }
+  gh()     { log_call "gh" "$@"; }
+  herdr()  { log_call "herdr" "$@"; }
+  cmux()   { log_call "cmux" "$@"; }
+  zellij() { log_call "zellij" "$@"; }
+  tmux()   { log_call "tmux" "$@"; }
+  jq()     { command jq "$@"; }
+}
+reset_mocks
 
 # --- Source the code under test ---
 WT_SPAWN_NO_CONFIG=1 source "$SCRIPT_DIR/../wt-spawn"
@@ -59,6 +64,7 @@ $(cat "$CALL_LOG")"
 # --- Tests ---
 
 setUp() {
+  reset_mocks
   : > "$CALL_LOG"
   FAKE_WT=$(mktemp -d)
 
@@ -69,7 +75,6 @@ setUp() {
   unset ZELLIJ TMUX
 
   AUTO_CREATE_DRAFT_PR=0
-  USE_ZMX=0
   INFER_HARNESS=auto
   INFER_MODEL=""
 }
@@ -912,6 +917,183 @@ test_base_long_flag_only() {
   assert_called "pi " "pi still called for inference"
 }
 
+test_existing_branch_reuses_worktree_and_resolves_pr() {
+  # =1 so the PR lookup (not the test's own AUTO_CREATE_DRAFT_PR=0 default) is what skips creation.
+  AUTO_CREATE_DRAFT_PR=1
+
+  git() {
+    log_call "git" "$@"
+    [[ "$*" == *"show-ref"* ]] && return 0  # branch exists
+    return 0
+  }
+
+  wt() {
+    log_call "wt" "$@"
+    printf '{"path":"%s"}\n' "$FAKE_WT"
+  }
+
+  herdr() {
+    log_call "herdr" "$@"
+    if [[ "$*" == *"workspace create"* ]]; then
+      echo '{"result":{"root_pane":{"pane_id":"pane-99"}}}'
+    fi
+  }
+
+  gh() {
+    log_call "gh" "$@"
+    if [[ "$*" == *"pr list"* ]]; then
+      echo "https://github.com/x/y/pull/1"
+    fi
+  }
+
+  local output
+  output=$(main --json -a sonnet -b feat/existing "fix stuff" 2>/dev/null)
+
+  assert_not_called "--create feat/existing" "existing branch reused, not created"
+  assert_called "gh pr list --head feat/existing --state open" "existing branch's open PR looked up"
+  assert_not_called "pr create" "no duplicate PR created for existing branch"
+  assertEquals '{"branch":"feat/existing","pr":"https://github.com/x/y/pull/1"}' "$output"
+}
+
+test_existing_branch_no_open_pr_creates_new_even_if_one_was_merged() {
+  # A merged/closed PR must not count as "already has one" — gh pr list
+  # --state open is what makes that distinction (gh pr view doesn't).
+  AUTO_CREATE_DRAFT_PR=1
+
+  git() {
+    log_call "git" "$@"
+    [[ "$*" == *"show-ref"* ]] && return 0  # branch exists
+    return 0
+  }
+
+  wt() {
+    log_call "wt" "$@"
+    printf '{"path":"%s"}\n' "$FAKE_WT"
+  }
+
+  herdr() {
+    log_call "herdr" "$@"
+    if [[ "$*" == *"workspace create"* ]]; then
+      echo '{"result":{"root_pane":{"pane_id":"pane-99"}}}'
+    fi
+  }
+
+  gh() {
+    log_call "gh" "$@"
+    if [[ "$*" == *"pr list"* ]]; then
+      return 0  # no open PRs — gh's --jq writes nothing for an empty result
+    elif [[ "$*" == *"pr create"* ]]; then
+      echo "https://github.com/x/y/pull/3"
+    fi
+  }
+
+  main --json -a sonnet -b feat/existing-closed-pr "fix stuff" >/dev/null 2>&1
+
+  assert_called "gh pr list --head feat/existing-closed-pr --state open" "checked for an open PR"
+  assert_called "pr create" "creates a new PR since none is open (a merged one doesn't count)"
+}
+
+test_existing_branch_explicit_pr_forces_creation_without_bootstrap_commit() {
+  # Push still runs (an existing branch may never have been pushed, e.g. after
+  # a --no-pr spawn) — only the empty bootstrap commit is skipped.
+  git() {
+    log_call "git" "$@"
+    [[ "$*" == *"show-ref"* ]] && return 0  # branch exists
+    return 0
+  }
+
+  wt() {
+    log_call "wt" "$@"
+    printf '{"path":"%s"}\n' "$FAKE_WT"
+  }
+
+  herdr() {
+    log_call "herdr" "$@"
+    if [[ "$*" == *"workspace create"* ]]; then
+      echo '{"result":{"root_pane":{"pane_id":"pane-99"}}}'
+    fi
+  }
+
+  gh() {
+    log_call "gh" "$@"
+    if [[ "$*" == *"pr create"* ]]; then
+      echo "https://github.com/x/y/pull/2"
+    fi
+  }
+
+  main --pr -a sonnet -b feat/existing "fix stuff"
+
+  assert_called "pr create" "--pr forces creation even for an existing branch"
+  assert_called "push -u" "still pushes, in case the existing branch was never pushed"
+  assert_not_called "commit --allow-empty" "no bootstrap commit on an existing branch"
+}
+
+test_inferred_branch_collision_still_creates() {
+  # An inferred name colliding with an existing branch must NOT be treated as
+  # reuse — only an explicit -b/--branch means "resume this branch".
+  git() {
+    log_call "git" "$@"
+    [[ "$*" == *"show-ref"* ]] && return 0  # would report "exists" if checked
+    return 0
+  }
+
+  wt() {
+    log_call "wt" "$@"
+    printf '{"path":"%s"}\n' "$FAKE_WT"
+  }
+
+  pi() {
+    log_call "pi" "$@"
+    echo '{"branch": "feat/collides", "name": "Collides"}'
+  }
+
+  herdr() {
+    log_call "herdr" "$@"
+    if [[ "$*" == *"workspace create"* ]]; then
+      echo '{"result":{"root_pane":{"pane_id":"pane-99"}}}'
+    fi
+  }
+
+  INFER_HARNESS=pi
+  main --no-pr -a sonnet "fix stuff"
+
+  assert_called "--create feat/collides" "inferred branch always creates, never reuses"
+}
+
+test_json_no_muxer_refuses_before_side_effects() {
+  unset HERDR_ENV HERDR_WORKSPACE_ID
+  TERM_PROGRAM=""
+
+  local output status
+  output=$(main --json --no-pr -a sonnet -b feat/no-muxer "fix stuff" 2>&1) && status=$? || status=$?
+
+  assertEquals "exits 2 with no muxer" 2 "$status"
+  assert_not_called "wt " "wt never called"
+  assert_not_called "gh " "gh never called"
+  echo "$output" | grep -qi "requires a muxer" || fail "error should mention muxer requirement"
+}
+
+test_json_emits_single_stdout_line() {
+  wt() {
+    log_call "wt" "$@"
+    printf '{"path":"%s"}\n' "$FAKE_WT"
+  }
+
+  herdr() {
+    log_call "herdr" "$@"
+    if [[ "$*" == *"workspace create"* ]]; then
+      echo '{"result":{"root_pane":{"pane_id":"pane-99"}}}'
+    fi
+  }
+
+  local output
+  output=$(main --json --no-pr -a sonnet -b feat/json-test "fix stuff" 2>/dev/null)
+
+  assert_called "--create feat/json-test" "sanity check: this is the create path, not reuse"
+  assertEquals "stdout is exactly one line" 1 "$(echo "$output" | wc -l | tr -d ' ')"
+  assertEquals '{"branch":"feat/json-test","pr":null}' "$output"
+}
+
 test_branch_rejects_invalid() {
   # Override git to reject "has space" as invalid branch name; succeed for everything else
   git() {
@@ -1229,125 +1411,6 @@ test_legacy_pr_flags_hidden_from_help() {
   echo "$help_text" | grep -qF -- '--no-pr' || fail "--no-pr should appear in help"
   ! echo "$help_text" | grep -qF -- '--create-pr' || fail "--create-pr should NOT appear in help"
   ! echo "$help_text" | grep -qF -- '--no-create-pr' || fail "--no-create-pr should NOT appear in help"
-
-  echo "$help_text" | grep -qF -- '--zmx' || fail "show_help must list --zmx"
-  echo "$help_text" | grep -qF -- '--no-zmx' || fail "show_help must list --no-zmx"
-}
-
-# --- zmx tests ---
-
-test_zmx_no_muxer() {
-  USE_ZMX=1
-  unset HERDR_ENV CMUX_WORKSPACE_ID CMUX_SURFACE_ID CMUX_PORT ZELLIJ TMUX TERM_PROGRAM
-  INFER_HARNESS=pi
-
-  wt() {
-    log_call "wt" "$@"
-    printf '{"path":"%s"}\n' "$FAKE_WT"
-  }
-  pi() {
-    log_call "pi" "$@"
-    echo '{"branch": "feat/zmx-test", "name": "Zmx Test"}'
-  }
-  zmx() { log_call "zmx" "$@"; }
-
-  main --no-pr -a sonnet "zmx bare test"
-
-  assert_called "zmx attach" "zmx called for bare terminal"
-}
-
-test_zmx_with_muxer() {
-  USE_ZMX=1
-  INFER_HARNESS=pi
-
-  wt() {
-    log_call "wt" "$@"
-    printf '{"path":"%s"}\n' "$FAKE_WT"
-  }
-  pi() {
-    log_call "pi" "$@"
-    echo '{"branch": "feat/herdr-zmx", "name": "Herdr Zmx"}'
-  }
-  herdr() {
-    log_call "herdr" "$@"
-    if [[ "$*" == *"workspace create"* ]]; then
-      echo '{"result":{"root_pane":{"pane_id":"pane-99"}}}'
-    fi
-  }
-  zmx() { log_call "zmx" "$@"; }
-
-  main --no-pr -a sonnet "herdr zmx test"
-
-  # herdr dispatch still works
-  assert_called "herdr pane run" "herdr pane run called"
-  assert_called "herdr workspace create" "herdr workspace create called"
-
-  # verify zmx wrapping in cmdfile (distinct code path from bare exec)
-  local cmdfile
-  cmdfile=$(cat "$CALL_LOG" | grep -oE '[^ ]*wt-cmd-[a-zA-Z0-9]+' | head -1)
-  if [[ -n "$cmdfile" && -f "$cmdfile" ]]; then
-    grep -q 'zmx attach' "$cmdfile" || fail "cmdfile should contain zmx attach"
-  else
-    fail "cmdfile not found: '$cmdfile'"
-  fi
-}
-
-test_zmx_flags() {
-  unset HERDR_ENV CMUX_WORKSPACE_ID CMUX_SURFACE_ID CMUX_PORT ZELLIJ TMUX TERM_PROGRAM
-  INFER_HARNESS=pi
-
-  wt() {
-    log_call "wt" "$@"
-    printf '{"path":"%s"}\n' "$FAKE_WT"
-  }
-  pi() {
-    log_call "pi" "$@"
-    echo '{"branch": "feat/flag-test", "name": "Flag Test"}'
-  }
-  zmx() { log_call "zmx" "$@"; }
-
-  # --zmx overrides config default (USE_ZMX=0)
-  USE_ZMX=0 main --no-pr --zmx -a sonnet "flag test"
-  assert_called "zmx attach" "--zmx flag enables zmx"
-
-  : > "$CALL_LOG"
-  # --no-zmx overrides config (USE_ZMX=1)
-  USE_ZMX=1 main --no-pr --no-zmx -a sonnet "flag test"
-  assert_not_called "zmx attach" "--no-zmx flag disables zmx"
-}
-
-test_zmx_missing_dependency() {
-  # Run in subshell: unset mock + empty PATH → command -v zmx fails
-  local output status
-  output=$(unset -f zmx; PATH="" USE_ZMX=1 main --no-pr --branch feat/test -a sonnet "test" 2>&1) && status=$? || status=$?
-  assertEquals "zmx missing is error" 2 "$status"
-  echo "$output" | grep -qi 'zmx is not installed' || fail "error message should mention zmx"
-}
-
-test_zmx_not_called_when_off() {
-  USE_ZMX=0
-  unset HERDR_ENV CMUX_WORKSPACE_ID CMUX_SURFACE_ID CMUX_PORT ZELLIJ TMUX TERM_PROGRAM
-  INFER_HARNESS=pi
-
-  wt() {
-    log_call "wt" "$@"
-    printf '{"path":"%s"}\n' "$FAKE_WT"
-  }
-  pi() {
-    log_call "pi" "$@"
-    echo '{"branch": "feat/no-zmx", "name": "No Zmx"}'
-  }
-  zmx() { log_call "zmx" "$@"; }
-
-  main --no-pr -a sonnet "no zmx"
-  assert_not_called "zmx attach" "zmx not called when USE_ZMX=0"
-}
-
-test_print_default_config_includes_use_zmx() {
-  local output
-  output=$(print_default_config)
-  grep -q "^USE_ZMX='0'$" <<<"$output" || fail "missing USE_ZMX in config output"
-  grep -q 'Use zmx for session persistence' <<<"$output" || fail "missing USE_ZMX comment in config output"
 }
 
 # --- shunit2 bootstrap ---

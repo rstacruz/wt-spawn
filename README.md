@@ -69,24 +69,16 @@ wt-spawn automatically creates workspaces using the multiplexer being used. No c
 - [iTerm2](https://iterm2.com/)
 - [tmux](https://github.com/tmux/tmux)
 
-## Session persistence (zmx)
+With none of these running, `wt-spawn` runs the agent inline in the current terminal instead — which blocks the caller until the agent exits. `--json` (see below) refuses to run at all in that case, since it exists for non-interactive callers that can't block.
 
-[zmx](https://github.com/neurosnap/zmx) gives agent processes detachable sessions — survive terminal closes, reconnect later. Works alongside any multiplexer or in a bare terminal.
+## Machine-readable output
 
-Enabled via config or flag:
-
-```sh
-# ~/.config/wt-spawn/config.sh
-# Use zmx for session persistence (0=off, 1=on). Requires zmx installed.
-USE_ZMX='1'
-```
+`--json` prints `{"branch": "...", "pr": "https://github.com/.../pull/1" | null}` to stdout after the agent launches — nothing else touches stdout, so `wt-spawn --json ... | jq .` is safe. Requires a multiplexer (see above); exits 2 immediately otherwise, before touching `$EDITOR` or making any inference call.
 
 ```sh
-wt-spawn --zmx "#sonnet fix login redirect"   # force on
-wt-spawn --no-zmx "#sonnet quick fix"         # force off
+wt-spawn --json -a sonnet -b feat/add-redis "add redis caching"
+# {"branch":"feat/add-redis","pr":"https://github.com/you/repo/pull/42"}
 ```
-
-When enabled, agents run inside `zmx attach <session>` sessions named `{worktree}-{agent}` (e.g. `fix-login-sonnet`). Detach with `ctrl+\`, reattach with `zmx attach fix-login-sonnet`, list with `zmx list`.
 
 ## Configuration
 
@@ -146,16 +138,16 @@ Agents can be configured. Here are the defaults:
 
 ```sh
 # ~/.config/wt-spawn/config.sh
-AGENTS[claude]='claude --dangerously-skip-permissions'
+AGENTS[claude]='claude'
 AGENTS[codex]='codex --sandbox workspace-write --ask-for-approval never'
-AGENTS[fable]='claude --model fable --dangerously-skip-permissions'
+AGENTS[fable]='claude --model fable'
 AGENTS[gpt-5.4]='codex --sandbox workspace-write --ask-for-approval never --model gpt-5.4'
 AGENTS[gpt-5.5]='codex --sandbox workspace-write --ask-for-approval never --model gpt-5.5'
-AGENTS[haiku]='claude --model haiku --dangerously-skip-permissions'
+AGENTS[haiku]='claude --model haiku'
 AGENTS[opencode]='opencode --auto --prompt'
-AGENTS[opus]='claude --model opus --dangerously-skip-permissions'
+AGENTS[opus]='claude --model opus'
 AGENTS[pi]='pi'
-AGENTS[sonnet]='claude --model sonnet --dangerously-skip-permissions'
+AGENTS[sonnet]='claude --model sonnet'
 ```
 
 ## Auto branch naming
@@ -189,9 +181,11 @@ wt-spawn -a sonnet --branch feat/add-redis "add redis caching"
 # branch = feat/add-redis, workspace name = Add redis
 ```
 
+If `NAME` already exists as a local branch, `wt-spawn` reuses its worktree instead of creating a new one — this only applies to an explicitly given `-b`, never an inferred name. This is a deliberate trade-off: unlike other flags, an existing branch no longer fails loudly — it's silently reused, which loses a typo-guard but is what tools resuming their own work need.
+
 ## Auto PR creation
 
-Every new worktree gets an empty draft PR so you can track work in GitHub as it happens. The PR title is the workspace name inferred from your prompt.
+Every new worktree gets an empty draft PR so you can track work in GitHub as it happens. The PR title is the workspace name inferred from your prompt. Reusing an existing branch (see above) skips this and looks up its open PR instead — if auto PR creation is enabled and none is found, one gets created, same as new.
 
 Configuration:
 

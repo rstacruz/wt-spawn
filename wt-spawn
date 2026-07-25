@@ -12,11 +12,11 @@ fi
 # Agent definitions — flags only, description appended at exec time.
 declare -A AGENTS=()
 AGENTS[pi]="pi"
-AGENTS[claude]="claude --dangerously-skip-permissions"
-AGENTS[sonnet]="claude --model sonnet --dangerously-skip-permissions"
-AGENTS[haiku]="claude --model haiku --dangerously-skip-permissions"
-AGENTS[opus]="claude --model opus --dangerously-skip-permissions"
-AGENTS[fable]="claude --model fable --dangerously-skip-permissions"
+AGENTS[claude]="claude"
+AGENTS[sonnet]="claude --model sonnet"
+AGENTS[haiku]="claude --model haiku"
+AGENTS[opus]="claude --model opus"
+AGENTS[fable]="claude --model fable"
 AGENTS[codex]="codex --sandbox workspace-write --ask-for-approval never"
 AGENTS[gpt-5.4]="codex --sandbox workspace-write --ask-for-approval never --model gpt-5.4"
 AGENTS[gpt-5.5]="codex --sandbox workspace-write --ask-for-approval never --model gpt-5.5"
@@ -74,9 +74,6 @@ Instruction:
 # Auto draft PR on new worktrees (set 0 to disable)
 AUTO_CREATE_DRAFT_PR="${AUTO_CREATE_DRAFT_PR:-1}"
 
-# Use zmx for session persistence (0=off, 1=on). Requires zmx installed.
-USE_ZMX="${USE_ZMX:-0}"
-
 # Message for the empty initial commit
 INITIAL_COMMIT_MESSAGE="${INITIAL_COMMIT_MESSAGE:-initial commit for branch}"
 
@@ -110,7 +107,7 @@ HEADER
   cat <<'AGENTS_HEADER'
 # Agent definitions — flags only, description appended at exec time.
 # Override or extend in config.sh. Use per-key assignment:
-#   AGENTS[sonnet]='claude --model sonnet --dangerously-skip-permissions'
+#   AGENTS[sonnet]='claude --model sonnet'
 # Whole-array assignment replaces all keys — prefer per-key.
 AGENTS_HEADER
   while IFS= read -r key; do
@@ -138,10 +135,6 @@ TEMPLATES_HEADER
   printf '\n'
   printf '# Remote to push to for draft PRs\n'
   printf "PR_REMOTE='%s'\n" "${PR_REMOTE//\'/\'\\\'\'}"
-  printf '\n'
-  printf '# Use zmx for session persistence (0=off, 1=on). Requires zmx installed.\n'
-  local use_zmx_val="${USE_ZMX:-0}"
-  printf "USE_ZMX='%s'\n" "${use_zmx_val//\'/\'\\\'\'}"
 }
 
 init_config() {
@@ -230,10 +223,9 @@ OPTIONS:
   --base <branch>          Base branch (passed to wt switch and gh pr create)
   -a, --agent <agent>     Agent to use (required, or use #agent-name tag)
   -t, --template <name>   Prompt template: plan, implement
-  --zmx                   Use zmx for session persistence
-  --no-zmx                Don't use zmx (overrides config)
   --pr                    Create a draft PR after worktree creation
   --no-pr                 Skip draft PR creation
+  --json                  Print {branch, pr} as JSON on success; requires a muxer
   --print-default-config  Print current defaults as shell config to stdout
   --init                  Write config to ~/.config/wt-spawn/config.sh
   -h, --help              Show this help message and exit
@@ -550,14 +542,18 @@ infer_branch_and_name() {
   printf '%s\t%s\n' "$branch" "${name:-$branch}"
 }
 
-# Create git worktree via wt, return its path
+# Create git worktree via wt, return its path. If existed=1, switch to the
+# branch's existing worktree instead of creating a new one.
 create_worktree() {
-  local branch="$1" base="${2:-}"
-  local -a base_arg=()
-  if [[ -n "$base" ]]; then
-    base_arg=(--base "$base")
+  local branch="$1" base="${2:-}" existed="${3:-0}"
+  local -a create_arg=() base_arg=()
+  if [[ "$existed" != "1" ]]; then
+    create_arg=(--create)
+    if [[ -n "$base" ]]; then base_arg=(--base "$base"); fi
+  elif [[ -n "$base" ]]; then
+    echo "! --base ignored for worktree checkout: branch '$branch' already exists (still used as the PR's base if one is created)" >&2
   fi
-  wt switch --create "$branch" "${base_arg[@]}" --format json | jq -r .path
+  wt switch "${create_arg[@]}" "$branch" "${base_arg[@]}" --format json | jq -r .path
 }
 
 # Write execute_cmd array to a temp file, return the file path
@@ -657,7 +653,7 @@ launch_agent() {
 
 # Entry point: parse args, resolve description, infer branch, create worktree, launch
 main() {
-  local agent="" template="" create_pr="" base="" branch=""
+  local agent="" template="" create_pr="" base="" branch="" json_output=""
   local positional_args=()
 
   while [[ $# -gt 0 ]]; do
@@ -686,10 +682,9 @@ main() {
         exit 2
       fi
       template="$2"; shift 2 ;;
-    --zmx)   USE_ZMX=1; shift ;;
-    --no-zmx) USE_ZMX=0; shift ;;
     --pr | --create-pr)       create_pr=1; shift ;;
     --no-pr | --no-create-pr) create_pr=0; shift ;;
+    --json)        json_output=1; shift ;;
     -h | --help)   show_help; exit 0 ;;
     --)            shift; positional_args+=("$@"); break ;;
     -)             positional_args+=("-"); shift ;;
@@ -711,6 +706,14 @@ main() {
     echo "Error: unknown template '$template'" >&2
     echo "Available templates:" >&2
     while IFS= read -r name; do echo "  $name" >&2; done < <(printf '%s\n' "${!PROMPT_TEMPLATES[@]}" | sort)
+    exit 2
+  fi
+
+  local muxer
+  muxer=$(get_muxer_type)
+  if [[ -n "$json_output" ]] && [[ "$muxer" == "none" ]]; then
+    echo "Error: --json requires a muxer (cmux/herdr/zellij/tmux/iterm2)." >&2
+    echo "Without one the agent runs in this terminal and blocks the caller." >&2
     exit 2
   fi
 
@@ -768,15 +771,11 @@ $description"
 
   ensure_dependencies || exit 2
 
-  if [[ "${USE_ZMX:-0}" == "1" ]] && ! command -v zmx >/dev/null 2>&1; then
-    echo "Error: zmx is not installed (not found in PATH). Install zmx or disable with --no-zmx / USE_ZMX=0." >&2
-    exit 2
-  fi
-
   # Resolve branch and workspace name
-  local ws_name
+  local ws_name branch_was_explicit=0
   if [[ -n "${branch:-}" ]]; then
     # --branch given: skip LLM inference, validate, derive display name
+    branch_was_explicit=1
     if ! git check-ref-format --branch "$branch" >/dev/null 2>&1; then
       echo "Error: invalid branch name '$branch'" >&2
       exit 1
@@ -788,13 +787,28 @@ $description"
     IFS=$'\t' read -r branch ws_name < <(infer_branch_and_name "$description") || exit 1
   fi
 
+  # Does the branch already exist locally? Only an explicit -b/--branch means
+  # "resume this" — an inferred name colliding with an existing branch is a
+  # collision, not intent, so inference keeps its typo/collision guard.
+  # (Origin-only branches count as new; local refs only.)
+  local branch_existed=0
+  if [[ "$branch_was_explicit" == "1" ]] && git show-ref --verify --quiet "refs/heads/$branch"; then
+    branch_existed=1
+  fi
+
   # Build execute_cmd
   local -a execute_cmd
   IFS=' ' read -r -a execute_cmd <<< "${AGENTS[$agent]}"
   execute_cmd+=("$description")
 
-  # Determine whether to create draft PR
+  # Determine whether to create a draft PR. For an existing branch, look up
+  # its PR instead of assuming one exists, so --json can still report it.
   local should_create_pr="${create_pr:-$AUTO_CREATE_DRAFT_PR}"
+  local pr_url=""
+  if [[ "$branch_existed" == "1" ]] && [[ -z "$create_pr" ]]; then
+    pr_url=$(gh pr list --head "$branch" --state open --json url -q '.[0].url' 2>/dev/null || true)
+    [[ -n "$pr_url" ]] && should_create_pr=0
+  fi
   local pr_title="" pr_body=""
   if [[ "$should_create_pr" == "1" ]]; then
     pr_title="${ws_name:-$branch}"
@@ -803,30 +817,31 @@ $description"
 
   # Create worktree
   echo "" >&2
-  echo "=== Creating worktree..." >&2
+  if [[ "$branch_existed" == "1" ]]; then
+    echo "=== Reusing worktree for existing branch..." >&2
+  else
+    echo "=== Creating worktree..." >&2
+  fi
   local worktree_path
-  worktree_path=$(create_worktree "$branch" "${base:-}")
+  worktree_path=$(create_worktree "$branch" "${base:-}" "$branch_existed")
 
   # Create draft PR if enabled (never blocks agent launch)
   if [[ "$should_create_pr" == "1" ]]; then
     echo "" >&2
     echo "=== Creating draft PR..." >&2
-    (
+    pr_url=$(
       cd "$worktree_path" || exit 1
-      GIT_TERMINAL_PROMPT=0 git -c commit.gpgsign=false commit --allow-empty -m "$INITIAL_COMMIT_MESSAGE" > /dev/null 2>&1 || true
+      if [[ "$branch_existed" != "1" ]]; then
+        GIT_TERMINAL_PROMPT=0 git -c commit.gpgsign=false commit --allow-empty -m "$INITIAL_COMMIT_MESSAGE" > /dev/null 2>&1 || true
+      fi
       GIT_TERMINAL_PROMPT=0 git push -u "$PR_REMOTE" "$branch" > /dev/null 2>&1 || true
       local -a gh_base=()
       if [[ -n "${base:-}" ]]; then
         gh_base=(--base "$base")
       fi
-      GH_PROMPT_DISABLED=1 gh pr create --draft --title "$pr_title" --body "$pr_body" "${gh_base[@]}" 2>/dev/null || true
+      GH_PROMPT_DISABLED=1 gh pr create --draft --title "$pr_title" --body "$pr_body" "${gh_base[@]}" 2>/dev/null | tail -n1 || true
     ) || true
-  fi
-
-  # zmx wrapping — prepend zmx attach before muxer dispatch
-  if [[ "${USE_ZMX:-0}" == "1" ]]; then
-    local zmx_session="$(basename "$worktree_path")-$agent"
-    execute_cmd=(zmx attach "$zmx_session" "${execute_cmd[@]}")
+    [[ -z "$pr_url" ]] && echo "! Draft PR creation failed — continuing without a PR" >&2
   fi
 
   # --- confirmation ---
@@ -838,26 +853,26 @@ $description"
       display_path="~/${worktree_path#$HOME/}"
     fi
   fi
-  local muxer
-  muxer=$(get_muxer_type)
 
   {
     echo ""
     echo "✓ Launching agent"
-    if [[ "${USE_ZMX:-0}" == "1" ]]; then
-      echo "  zmx:      $zmx_session"
-      echo "  command:  zmx attach $zmx_session ${AGENTS[$agent]}"
-    else
-      echo "  command:  ${AGENTS[$agent]}"
-    fi
+    echo "  command:  ${AGENTS[$agent]}"
     echo "  muxer:    ${muxer}"
     echo "  name:     ${ws_name:-$branch}"
     echo "  branch:   ${branch}"
     echo "  path:     ${display_path}"
+    echo "  pr:       ${pr_url:-—}"
     echo ""
   } >&2
 
-  launch_agent "${ws_name:-$branch}" "$branch" "$worktree_path" "${execute_cmd[@]}"
+  if [[ -n "$json_output" ]]; then
+    launch_agent "${ws_name:-$branch}" "$branch" "$worktree_path" "${execute_cmd[@]}" >&2
+    jq -cn --arg branch "$branch" --arg pr "$pr_url" \
+      '{branch:$branch, pr:(if $pr=="" then null else $pr end)}'
+  else
+    launch_agent "${ws_name:-$branch}" "$branch" "$worktree_path" "${execute_cmd[@]}"
+  fi
 }
 
 if [[ "${BASH_SOURCE[0]}" == "${0}" ]]; then
