@@ -1028,12 +1028,15 @@ test_existing_branch_explicit_pr_forces_creation_without_bootstrap_commit() {
   assert_not_called "commit --allow-empty" "no bootstrap commit on an existing branch"
 }
 
-test_inferred_branch_collision_still_creates() {
-  # An inferred name colliding with an existing branch must NOT be treated as
-  # reuse — only an explicit -b/--branch means "resume this branch".
+test_inferred_branch_collision_gets_suffixed() {
+  # An inferred name colliding with an existing branch must be suffixed
+  # (-2, -3, ...) rather than treated as reuse or left to fail against wt.
   git() {
     log_call "git" "$@"
-    [[ "$*" == *"show-ref"* ]] && return 0  # would report "exists" if checked
+    case "$*" in
+      *"show-ref"*"feat/collides-2"*) return 1 ;;  # first free slot
+      *"show-ref"*"feat/collides"*)   return 0 ;;  # base name taken
+    esac
     return 0
   }
 
@@ -1057,7 +1060,68 @@ test_inferred_branch_collision_still_creates() {
   INFER_HARNESS=pi
   main --no-pr -a sonnet "fix stuff"
 
-  assert_called "--create feat/collides" "inferred branch always creates, never reuses"
+  assert_called "--create feat/collides-2" "collision suffixed to next free name"
+  assert_not_called "--create feat/collides " "base name never used once taken"
+  assert_called "--label Collides (2)" "workspace label reflects the suffix too"
+}
+
+test_inferred_branch_multi_collision_gets_suffixed() {
+  # -2 and -3 both taken → falls through to -4, exercising the loop.
+  git() {
+    log_call "git" "$@"
+    case "$*" in
+      *"show-ref"*"feat/collides-4"*) return 1 ;;  # first free slot
+      *"show-ref"*"feat/collides"*)   return 0 ;;  # base and -2, -3 taken
+    esac
+    return 0
+  }
+
+  wt() {
+    log_call "wt" "$@"
+    printf '{"path":"%s"}\n' "$FAKE_WT"
+  }
+
+  pi() {
+    log_call "pi" "$@"
+    echo '{"branch": "feat/collides", "name": "Collides"}'
+  }
+
+  herdr() {
+    log_call "herdr" "$@"
+    if [[ "$*" == *"workspace create"* ]]; then
+      echo '{"result":{"root_pane":{"pane_id":"pane-99"}}}'
+    fi
+  }
+
+  INFER_HARNESS=pi
+  main --no-pr -a sonnet "fix stuff"
+
+  assert_called "--create feat/collides-4" "multi-collision suffixed past -2 and -3"
+}
+
+test_inferred_branch_collision_cap_exceeded_aborts() {
+  # base name and -2 through -20 all taken → dedupe_branch_name gives up
+  # rather than looping forever or falling through to wt with a taken name.
+  git() {
+    log_call "git" "$@"
+    [[ "$*" == *"show-ref"* ]] && return 0  # every candidate reports "exists"
+    return 0
+  }
+
+  wt() { log_call "wt" "$@"; }
+
+  pi() {
+    log_call "pi" "$@"
+    echo '{"branch": "feat/collides", "name": "Collides"}'
+  }
+
+  INFER_HARNESS=pi
+  local output status
+  output=$(main --no-pr -a sonnet "fix stuff" 2>&1) && status=$? || status=$?
+
+  assertEquals "exits non-zero when no free name is found" 1 "$status"
+  assert_not_called "wt " "wt never called once the cap is exceeded"
+  echo "$output" | grep -qi "20 attempts" || fail "error should mention the attempt cap"
 }
 
 test_json_no_muxer_refuses_before_side_effects() {

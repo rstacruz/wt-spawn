@@ -183,6 +183,8 @@ wt-spawn -a sonnet --branch feat/add-redis "add redis caching"
 
 If `NAME` already exists as a local branch, `wt-spawn` reuses its worktree instead of creating a new one — this only applies to an explicitly given `-b`, never an inferred name. This is a deliberate trade-off: unlike other flags, an existing branch no longer fails loudly — it's silently reused, which loses a typo-guard but is what tools resuming their own work need.
 
+An inferred name that happens to collide with an existing local branch is handled differently: it's not treated as reuse, since a collision there is incidental rather than intent. Instead it's suffixed (`-2`, `-3`, ...) until a free name is found — the workspace display name gets the same suffix appended (e.g. `Add redis (2)`) so it's distinguishable from the earlier spawn.
+
 ## Auto PR creation
 
 Every new worktree gets an empty draft PR so you can track work in GitHub as it happens. The PR title is the workspace name inferred from your prompt. Reusing an existing branch (see above) skips this and looks up its open PR instead — if auto PR creation is enabled and none is found, one gets created, same as new.

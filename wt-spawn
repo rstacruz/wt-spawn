@@ -542,6 +542,21 @@ infer_branch_and_name() {
   printf '%s\t%s\n' "$branch" "${name:-$branch}"
 }
 
+# Suffix branch with -2, -3, ... until a free local branch name is found.
+# Caps at 20 attempts to avoid pathological loops.
+dedupe_branch_name() {
+  local branch="$1" candidate="$1" suffix=2
+  while git show-ref --verify --quiet "refs/heads/$candidate"; do
+    if (( suffix > 20 )); then
+      echo "Error: could not find a free branch name after 20 attempts (base: '$branch')" >&2
+      return 1
+    fi
+    candidate="${branch}-${suffix}"
+    ((suffix++))
+  done
+  printf '%s' "$candidate"
+}
+
 # Create git worktree via wt, return its path. If existed=1, switch to the
 # branch's existing worktree instead of creating a new one.
 create_worktree() {
@@ -785,11 +800,19 @@ $description"
     # Infer branch and workspace name (single LLM call)
     ensure_valid_infer_harness || exit 2
     IFS=$'\t' read -r branch ws_name < <(infer_branch_and_name "$description") || exit 1
+    local deduped_branch
+    deduped_branch=$(dedupe_branch_name "$branch") || exit 1
+    # Reflect the collision in the display name too — otherwise the muxer
+    # label and PR title would be indistinguishable from the earlier spawn.
+    if [[ "$deduped_branch" != "$branch" ]]; then
+      ws_name="$ws_name (${deduped_branch##*-})"
+    fi
+    branch="$deduped_branch"
   fi
 
   # Does the branch already exist locally? Only an explicit -b/--branch means
-  # "resume this" — an inferred name colliding with an existing branch is a
-  # collision, not intent, so inference keeps its typo/collision guard.
+  # "resume this" — an inferred branch is never a collision here, since
+  # dedupe_branch_name already suffixed it to a free name above.
   # (Origin-only branches count as new; local refs only.)
   local branch_existed=0
   if [[ "$branch_was_explicit" == "1" ]] && git show-ref --verify --quiet "refs/heads/$branch"; then
