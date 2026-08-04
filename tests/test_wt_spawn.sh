@@ -77,6 +77,7 @@ setUp() {
   AUTO_CREATE_DRAFT_PR=0
   INFER_HARNESS=auto
   INFER_MODEL=""
+  MAX_PROMPT_CHARS=4000
 }
 
 tearDown() {
@@ -194,6 +195,7 @@ test_print_default_config() {
   grep -q '^AUTO_CREATE_DRAFT_PR=' <<<"$output" || fail "missing AUTO_CREATE_DRAFT_PR"
   grep -q '^INITIAL_COMMIT_MESSAGE=' <<<"$output" || fail "missing INITIAL_COMMIT_MESSAGE"
   grep -q '^PR_REMOTE=' <<<"$output" || fail "missing PR_REMOTE"
+  grep -q '^MAX_PROMPT_CHARS=' <<<"$output" || fail "missing MAX_PROMPT_CHARS"
 }
 
 test_init_creates_config() {
@@ -395,6 +397,96 @@ test_no_agent_no_hashtag_errors() {
   local status=0
   ( main --no-pr "fix bug" ) || status=$?
   assertEquals "agent required when absent from flag and prompt" 2 "$status"
+}
+
+test_long_prompt_rejected() {
+  local long_prompt status=0 output
+  long_prompt=$(printf 'a%.0s' $(seq 1 "$MAX_PROMPT_CHARS"))
+  output=$( ( main --no-pr -a sonnet "$long_prompt" ) 2>&1 ) || status=$?
+  assertEquals "prompt at limit is rejected" 1 "$status"
+  echo "$output" | grep -qi "under $MAX_PROMPT_CHARS" || fail "error message should mention the limit"
+  echo "$output" | grep -qi -- '--no-max-chars' || fail "error message should mention --no-max-chars"
+  assert_not_called "claude" "agent must not run when prompt is too long"
+  assert_not_called "wt switch" "worktree must not be created when prompt is too long"
+}
+
+test_prompt_just_under_limit_accepted() {
+  local ok_prompt
+  ok_prompt=$(printf 'a%.0s' $(seq 1 "$((MAX_PROMPT_CHARS - 1))"))
+  (
+    unset HERDR_ENV
+    wt() { log_call "wt" "$@"; printf '{"path":"%s"}\n' "$FAKE_WT"; }
+    claude() { log_call "claude" "$@"; echo '{"branch": "feat/ok-prompt", "name": "Ok prompt"}'; }
+    main --no-pr -a sonnet "$ok_prompt"
+  )
+  assert_called "claude --model sonnet" "prompt one char under the limit is accepted"
+}
+
+test_invalid_max_prompt_chars_errors() {
+  local status=0 output
+  MAX_PROMPT_CHARS="not-a-number"
+  output=$( ( main --no-pr -a sonnet "fix bug" ) 2>&1 ) || status=$?
+  assertEquals "non-integer MAX_PROMPT_CHARS is rejected" 2 "$status"
+  echo "$output" | grep -qi 'MAX_PROMPT_CHARS' || fail "error message should mention MAX_PROMPT_CHARS"
+  assert_not_called "claude" "agent must not run with an invalid MAX_PROMPT_CHARS"
+}
+
+test_max_prompt_chars_leading_zero_errors() {
+  local status=0 output
+  # A leading zero would be parsed as octal by bash arithmetic if this
+  # slipped past validation — reject it instead of misinterpreting it.
+  MAX_PROMPT_CHARS="08000"
+  output=$( ( main --no-pr -a sonnet "fix bug" ) 2>&1 ) || status=$?
+  assertEquals "leading-zero MAX_PROMPT_CHARS is rejected" 2 "$status"
+  echo "$output" | grep -qi 'MAX_PROMPT_CHARS' || fail "error message should mention MAX_PROMPT_CHARS"
+  assert_not_called "claude" "agent must not run with a leading-zero MAX_PROMPT_CHARS"
+}
+
+test_long_prompt_allowed_with_no_max_chars() {
+  local long_prompt
+  long_prompt=$(printf 'a%.0s' $(seq 1 "$MAX_PROMPT_CHARS"))
+  (
+    unset HERDR_ENV
+    wt() { log_call "wt" "$@"; printf '{"path":"%s"}\n' "$FAKE_WT"; }
+    claude() { log_call "claude" "$@"; echo '{"branch": "feat/long-prompt", "name": "Long prompt"}'; }
+    main --no-pr --no-max-chars -a sonnet "$long_prompt"
+  )
+  assert_called "claude --model sonnet" "agent runs when check is overridden"
+}
+
+test_long_prompt_allowed_with_max_prompt_chars_zero() {
+  local long_prompt
+  long_prompt=$(printf 'a%.0s' $(seq 1 "$MAX_PROMPT_CHARS"))
+  MAX_PROMPT_CHARS=0
+  (
+    unset HERDR_ENV
+    wt() { log_call "wt" "$@"; printf '{"path":"%s"}\n' "$FAKE_WT"; }
+    claude() { log_call "claude" "$@"; echo '{"branch": "feat/long-prompt", "name": "Long prompt"}'; }
+    main --no-pr -a sonnet "$long_prompt"
+  )
+  assert_called "claude --model sonnet" "agent runs when MAX_PROMPT_CHARS=0"
+}
+
+test_long_prompt_via_editor_preserves_draft() {
+  local long_prompt fake_editor status=0 output preserved_path
+  long_prompt=$(printf 'a%.0s' $(seq 1 "$MAX_PROMPT_CHARS"))
+  fake_editor=$(mktemp "${TMPDIR:-/tmp}/wt-fake-editor-XXXXXX")
+  chmod +x "$fake_editor"
+  {
+    echo '#!/usr/bin/env bash'
+    printf 'printf %%s %q > "$1"\n' "$long_prompt"
+  } > "$fake_editor"
+
+  output=$( ( EDITOR="$fake_editor" main --no-pr -a sonnet ) 2>&1 ) || status=$?
+  assertEquals "editor-authored long prompt is rejected" 1 "$status"
+  echo "$output" | grep -qi 'preserved at' || fail "should tell user where the draft was preserved
+$output"
+
+  preserved_path=$(echo "$output" | grep -oE '/[^ ]+/wt\.[A-Za-z0-9]+' | head -1)
+  [[ -n "$preserved_path" ]] || fail "could not find preserved path in output: $output"
+  [[ -f "$preserved_path" ]] || fail "preserved draft file should still exist: $preserved_path"
+
+  rm -f "$fake_editor" "$preserved_path"
 }
 
 test_hashtag_via_file() {

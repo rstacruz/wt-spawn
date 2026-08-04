@@ -208,3 +208,30 @@ It's enabled by default. `--pr` and `--no-pr` flags are available to override th
 wt-spawn --no-pr "#sonnet fix typo in README"
 ```
 
+## Prompt length limit
+
+Agents are likely to reject very long prompts (e.g. Claude Code's `/goal` has a ~4000-char limit). `wt-spawn` rejects prompts at or above this length before creating a worktree/PR, rather than letting the agent fail later.
+
+Prefer referencing a file instead of inlining its contents:
+
+```sh
+wt-spawn "#sonnet #implement ~/.plans/refactor-auth.md"
+```
+
+Configuration:
+
+```sh
+# ~/.config/wt-spawn/config.sh
+
+# Reject prompts at/above this many characters (0 disables the check).
+# Must be a non-negative integer — anything else (including empty) is an
+# error, not a way to disable the check.
+MAX_PROMPT_CHARS=4000
+```
+
+Override per-call with `--no-max-chars`:
+
+```sh
+wt-spawn --no-max-chars -a sonnet @very-long-prompt.txt
+```
+

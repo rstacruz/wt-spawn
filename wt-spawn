@@ -80,6 +80,10 @@ INITIAL_COMMIT_MESSAGE="${INITIAL_COMMIT_MESSAGE:-initial commit for branch}"
 # Remote to push to for draft PRs
 PR_REMOTE="${PR_REMOTE:-origin}"
 
+# Reject prompts at/above this many characters (0 disables the check).
+# Claude Code's /goal-style slash-command args have a ~4000-char ceiling.
+MAX_PROMPT_CHARS="${MAX_PROMPT_CHARS:-4000}"
+
 print_default_config() {
   cat <<'HEADER'
 # wt-spawn configuration
@@ -135,6 +139,9 @@ TEMPLATES_HEADER
   printf '\n'
   printf '# Remote to push to for draft PRs\n'
   printf "PR_REMOTE='%s'\n" "${PR_REMOTE//\'/\'\\\'\'}"
+  printf '\n'
+  printf '# Reject prompts at/above this many characters (0 disables the check).\n'
+  printf "MAX_PROMPT_CHARS='%s'\n" "${MAX_PROMPT_CHARS//\'/\'\\\'\'}"
 }
 
 init_config() {
@@ -225,6 +232,7 @@ OPTIONS:
   -t, --template <name>   Prompt template: plan, implement
   --pr                    Create a draft PR after worktree creation
   --no-pr                 Skip draft PR creation
+  --no-max-chars          Skip the prompt length check (current limit: $MAX_PROMPT_CHARS chars, 0 = disabled)
   --json                  Print {branch, pr} as JSON on success; requires a muxer
   --print-default-config  Print current defaults as shell config to stdout
   --init                  Write config to ~/.config/wt-spawn/config.sh
@@ -669,6 +677,7 @@ launch_agent() {
 # Entry point: parse args, resolve description, infer branch, create worktree, launch
 main() {
   local agent="" template="" create_pr="" base="" branch="" json_output=""
+  local no_max_chars=""
   local positional_args=()
 
   while [[ $# -gt 0 ]]; do
@@ -699,6 +708,7 @@ main() {
       template="$2"; shift 2 ;;
     --pr | --create-pr)       create_pr=1; shift ;;
     --no-pr | --no-create-pr) create_pr=0; shift ;;
+    --no-max-chars) no_max_chars=1; shift ;;
     --json)        json_output=1; shift ;;
     -h | --help)   show_help; exit 0 ;;
     --)            shift; positional_args+=("$@"); break ;;
@@ -781,6 +791,23 @@ $description"
 
   if [[ -z "${description//[$' \t\n']}" ]]; then
     echo "Error: empty prompt" >&2
+    exit 1
+  fi
+
+  if [[ -z "$no_max_chars" ]] && ! [[ "$MAX_PROMPT_CHARS" =~ ^(0|[1-9][0-9]*)$ ]]; then
+    echo "Error: MAX_PROMPT_CHARS must be a non-negative integer (got '$MAX_PROMPT_CHARS')" >&2
+    exit 2
+  fi
+
+  if [[ -z "$no_max_chars" ]] && (( MAX_PROMPT_CHARS > 0 )) && (( ${#description} >= MAX_PROMPT_CHARS )); then
+    if [[ -n "${tmpfile:-}" ]] && [[ -f "$tmpfile" ]]; then
+      trap - EXIT
+      echo "Your draft is preserved at: $tmpfile (not auto-deleted this time)." >&2
+    fi
+    echo "Error: prompt is ${#description} chars — must be under $MAX_PROMPT_CHARS." >&2
+    echo "Agents are likely to reject very long prompts. Consider writing details to a" >&2
+    echo "file and reference it instead (e.g. \"Implement the plan at /tmp/plan.md\")." >&2
+    echo "Or pass --no-max-chars to override." >&2
     exit 1
   fi
 
