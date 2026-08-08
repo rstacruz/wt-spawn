@@ -27,6 +27,13 @@ wt-spawn @prompt.txt               # via file
 echo "add dark mode" | wt-spawn -  # via stdin
 ```
 
+Resuming existing work. `pr:N` switches to an existing PR's worktree (creating it if missing) and spawns the agent there — no new branch, no draft PR, no branch-name inference:
+
+```sh
+wt-spawn "#sonnet pr:123 address review feedback"
+wt-spawn -a sonnet -b pr:123 "continue"
+```
+
 This will:
 
 - Come up with a branch name [automatically](#auto-branch-naming)
