@@ -22,6 +22,7 @@ reset_mocks() {
   gh()     { log_call "gh" "$@"; }
   herdr()  { log_call "herdr" "$@"; }
   cmux()   { log_call "cmux" "$@"; }
+  orca()   { log_call "orca" "$@"; }
   zellij() { log_call "zellij" "$@"; }
   tmux()   { log_call "tmux" "$@"; }
   jq()     { command jq "$@"; }
@@ -72,6 +73,7 @@ setUp() {
   export HERDR_ENV=1
   export HERDR_WORKSPACE_ID="ws-test-123"
   unset CMUX_WORKSPACE_ID CMUX_SURFACE_ID CMUX_PORT
+  unset ORCA_WORKSPACE_ID ORCA_TERMINAL_HANDLE
   unset ZELLIJ TMUX
 
   AUTO_CREATE_DRAFT_PR=0
@@ -121,6 +123,42 @@ test_main_herdr_integration() {
   # No PR commands
   assert_not_called "gh pr create"
   assert_not_called "git commit"
+}
+
+test_get_muxer_type_orca() {
+  # Simulate Orca environment: ORCA_WORKSPACE_ID set, no cmux/herdr
+  unset HERDR_ENV CMUX_WORKSPACE_ID CMUX_SURFACE_ID CMUX_PORT ZELLIJ TMUX
+  export ORCA_WORKSPACE_ID="ws-test-123"
+  assertEquals "orca" "$(get_muxer_type)"
+  unset ORCA_WORKSPACE_ID
+}
+
+test_main_orca_integration() {
+  unset HERDR_ENV
+  export ORCA_WORKSPACE_ID="ws-test-123"
+  INFER_HARNESS=pi
+
+  wt() {
+    log_call "wt" "$@"
+    printf '{"path":"%s"}\n' "$FAKE_WT"
+  }
+
+  pi() {
+    log_call "pi" "$@"
+    echo '{"branch": "feat/orca-test", "name": "Orca Test"}'
+  }
+
+  main --no-pr -a sonnet "add orca feature"
+
+  # worktree created first via wt, Orca just opens a terminal in it
+  assert_called "wt switch" "wt switch called"
+  assert_called "--create feat/orca-test" "correct branch"
+  assert_called "orca terminal create" "orca terminal create called"
+  assert_called "--worktree path:$FAKE_WT" "orca terminal targets the worktree path"
+  assert_called "--title Orca Test" "orca terminal has correct title"
+  assert_not_called "herdr " "herdr not called"
+
+  unset ORCA_WORKSPACE_ID
 }
 
 test_retry_on_first_failure() {
