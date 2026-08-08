@@ -1275,6 +1275,10 @@ test_pr_ignores_base_and_pr_flags() {
   grep -q -- "--pr ignored for PR resume" <<<"$err" || fail "--pr should warn and be ignored"
   assert_called "wt switch pr:2" "pr: shortcut used"
   assert_not_called "--base main" "base not passed to wt switch"
+
+  # --no-pr needs no warning — the behavior already matches (no PR created)
+  err=$(main -a sonnet -b pr:2 --no-pr "fix stuff" 2>&1 >/dev/null)
+  ! grep -q -- "--pr ignored" <<<"$err" || fail "--no-pr must not warn about --pr"
 }
 
 test_inferred_branch_collision_gets_suffixed() {

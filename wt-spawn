@@ -226,8 +226,8 @@ show_help() {
   cat <<EOF
 Usage: wt-spawn [-a <agent>] [-t <template>] [-b <name>] [--base <branch>] [pr:N] [prompt...]
 
-Starts an agent in a new git worktree. Creates a git branch,
-worktree, and draft pull request.
+Starts an agent in a git worktree. By default it creates a new branch,
+worktree, and draft PR; pr:N resumes an existing PR instead.
 
 OPTIONS:
   -b, --branch <name>     Branch name or pr:N (skips LLM inference; pr:N resumes an existing PR)
@@ -866,7 +866,7 @@ $description"
     ws_name=$(jq -r .title <<<"$pr_json")
     pr_url=$(jq -r .url <<<"$pr_json")
     [[ -n "$base" ]] && echo "! --base ignored for PR resume: PR #$pr_number's branch is already set" >&2
-    [[ -n "$create_pr" ]] && echo "! --pr ignored for PR resume: PR #$pr_number already exists" >&2
+    [[ "$create_pr" == "1" ]] && echo "! --pr ignored for PR resume: PR #$pr_number already exists" >&2
   elif [[ -n "${branch:-}" ]]; then
     # --branch given: skip LLM inference, validate, derive display name
     branch_was_explicit=1
