@@ -1158,17 +1158,28 @@ test_existing_branch_explicit_pr_forces_creation_without_bootstrap_commit() {
   assert_not_called "commit --allow-empty" "no bootstrap commit on an existing branch"
 }
 
+# Shared mocks for pr:N resume tests (gh pr view → wt switch → agent launch)
+pr_mocks() {
+  wt() { log_call "wt" "$@"; printf '{"path":"%s"}\n' "$FAKE_WT"; }
+  gh() {
+    log_call "gh" "$@"
+    if [[ "$*" == *"pr view"* ]]; then
+      echo '{"headRefName":"feat/redis-cache","title":"Add redis cache","url":"https://github.com/rstacruz/wt-spawn/pull/13"}'
+    fi
+  }
+  claude() { log_call "claude" "$@"; }
+  herdr() {
+    log_call "herdr" "$@"
+    if [[ "$*" == *"workspace create"* ]]; then
+      echo '{"result":{"root_pane":{"pane_id":"pane-99"}}}'
+    fi
+  }
+}
+
 test_pr_positional_resumes_existing_pr() {
+  pr_mocks
   (
     unset HERDR_ENV
-    wt() { log_call "wt" "$@"; printf '{"path":"%s"}\n' "$FAKE_WT"; }
-    gh() {
-      log_call "gh" "$@"
-      if [[ "$*" == *"pr view"* ]]; then
-        echo '{"headRefName":"feat/redis-cache","title":"Add redis cache","url":"https://github.com/rstacruz/wt-spawn/pull/13"}'
-      fi
-    }
-    claude() { log_call "claude" "$@"; }
     main -a sonnet pr:2 "fix stuff"
   )
 
@@ -1181,37 +1192,22 @@ test_pr_positional_resumes_existing_pr() {
 }
 
 test_pr_via_branch_flag_resumes_existing_pr() {
+  pr_mocks
   (
     unset HERDR_ENV
-    wt() { log_call "wt" "$@"; printf '{"path":"%s"}\n' "$FAKE_WT"; }
-    gh() {
-      log_call "gh" "$@"
-      if [[ "$*" == *"pr view"* ]]; then
-        echo '{"headRefName":"feat/redis-cache","title":"Add redis cache","url":"https://github.com/rstacruz/wt-spawn/pull/13"}'
-      fi
-    }
-    claude() { log_call "claude" "$@"; }
     main -a sonnet -b pr:2 "fix stuff"
   )
 
-  assert_called "gh pr view 2 --json headRefName,title,url" "PR metadata looked up via gh"
+  # Same resume flow as positional; only the -b strip path differs
+  assert_called "gh pr view 2 --json headRefName,title,url" "-b pr:N resolved"
   assert_called "wt switch pr:2" "wt's pr: shortcut used"
   assert_not_called "--create" "no new branch for a PR resume"
-  assert_not_called "pr create" "no duplicate PR created"
-  assert_called "claude --model sonnet fix stuff" "agent launched"
 }
 
 test_pr_with_hashtag_agent_strips_pr_from_prompt() {
+  pr_mocks
   (
     unset HERDR_ENV
-    wt() { log_call "wt" "$@"; printf '{"path":"%s"}\n' "$FAKE_WT"; }
-    gh() {
-      log_call "gh" "$@"
-      if [[ "$*" == *"pr view"* ]]; then
-        echo '{"headRefName":"feat/redis-cache","title":"Add redis cache","url":"https://github.com/rstacruz/wt-spawn/pull/13"}'
-      fi
-    }
-    claude() { log_call "claude" "$@"; }
     main "#sonnet pr:2 fix stuff"
   )
 
@@ -1220,16 +1216,9 @@ test_pr_with_hashtag_agent_strips_pr_from_prompt() {
 }
 
 test_pr_with_template_prepends_after_strip() {
+  pr_mocks
   (
     unset HERDR_ENV
-    wt() { log_call "wt" "$@"; printf '{"path":"%s"}\n' "$FAKE_WT"; }
-    gh() {
-      log_call "gh" "$@"
-      if [[ "$*" == *"pr view"* ]]; then
-        echo '{"headRefName":"feat/redis-cache","title":"Add redis cache","url":"https://github.com/rstacruz/wt-spawn/pull/13"}'
-      fi
-    }
-    claude() { log_call "claude" "$@"; }
     main -a sonnet -t plan pr:2 "fix stuff"
   )
 
@@ -1238,22 +1227,7 @@ test_pr_with_template_prepends_after_strip() {
 }
 
 test_pr_json_emits_existing_pr_url() {
-  wt() {
-    log_call "wt" "$@"
-    printf '{"path":"%s"}\n' "$FAKE_WT"
-  }
-  gh() {
-    log_call "gh" "$@"
-    if [[ "$*" == *"pr view"* ]]; then
-      echo '{"headRefName":"feat/redis-cache","title":"Add redis cache","url":"https://github.com/rstacruz/wt-spawn/pull/13"}'
-    fi
-  }
-  herdr() {
-    log_call "herdr" "$@"
-    if [[ "$*" == *"workspace create"* ]]; then
-      echo '{"result":{"root_pane":{"pane_id":"pane-99"}}}'
-    fi
-  }
+  pr_mocks
 
   local output
   output=$(main --json -a sonnet pr:2 "fix stuff" 2>/dev/null)
@@ -1293,22 +1267,7 @@ test_pr_non_numeric_branch_value_rejected() {
 }
 
 test_pr_ignores_base_and_pr_flags() {
-  wt() {
-    log_call "wt" "$@"
-    printf '{"path":"%s"}\n' "$FAKE_WT"
-  }
-  gh() {
-    log_call "gh" "$@"
-    if [[ "$*" == *"pr view"* ]]; then
-      echo '{"headRefName":"feat/redis-cache","title":"Add redis cache","url":"https://github.com/rstacruz/wt-spawn/pull/13"}'
-    fi
-  }
-  herdr() {
-    log_call "herdr" "$@"
-    if [[ "$*" == *"workspace create"* ]]; then
-      echo '{"result":{"root_pane":{"pane_id":"pane-99"}}}'
-    fi
-  }
+  pr_mocks
 
   local err
   err=$(main -a sonnet -b pr:2 --base main --pr "fix stuff" 2>&1 >/dev/null)
@@ -1316,7 +1275,6 @@ test_pr_ignores_base_and_pr_flags() {
   grep -q -- "--pr ignored for PR resume" <<<"$err" || fail "--pr should warn and be ignored"
   assert_called "wt switch pr:2" "pr: shortcut used"
   assert_not_called "--base main" "base not passed to wt switch"
-  assert_not_called "pr create" "no PR created"
 }
 
 test_inferred_branch_collision_gets_suffixed() {

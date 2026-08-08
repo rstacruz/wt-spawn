@@ -576,8 +576,7 @@ create_worktree() {
   local branch="$1" base="${2:-}" existed="${3:-0}" pr_number="${4:-}"
   local -a create_arg=() base_arg=()
   if [[ -n "$pr_number" ]]; then
-    # Resume existing PR — wt's pr: shortcut resolves the worktree itself
-    # (handles fork PRs and branches that exist only on the remote).
+    # Resume PR — wt's pr: shortcut resolves the worktree (handles fork/remote-only branches).
     wt switch "pr:$pr_number" --format json | jq -r .path
     return
   fi
@@ -857,9 +856,7 @@ $description"
   # Resolve branch and workspace name
   local ws_name branch_was_explicit=0
   if [[ -n "$pr_number" ]]; then
-    # pr:N resume: metadata from gh, branch/url from the PR. wt's pr: shortcut
-    # resolves the worktree (handles fork PRs and remote-only branches), so no
-    # --create, no inference, no dedupe here.
+    # pr:N resume — gh supplies branch/title/url; wt's pr: shortcut handles the worktree, so no inference or --create.
     local pr_json
     pr_json=$(gh pr view "$pr_number" --json headRefName,title,url 2>/dev/null) || {
       echo "Error: PR #$pr_number not found (is it in this repo?)" >&2
