@@ -224,13 +224,13 @@ sorted_agents() {
 # Print usage text and available agents
 show_help() {
   cat <<EOF
-Usage: wt-spawn [-a <agent>] [-t <template>] [-b <name>] [--base <branch>] [prompt...]
+Usage: wt-spawn [-a <agent>] [-t <template>] [-b <name>] [--base <branch>] [pr:N] [prompt...]
 
-Starts an agent in a new git worktree. Creates a git branch,
-worktree, and draft pull request.
+Starts an agent in a git worktree. By default it creates a new branch,
+worktree, and draft PR; pr:N resumes an existing PR instead.
 
 OPTIONS:
-  -b, --branch <name>     Branch name (skips LLM inference)
+  -b, --branch <name>     Branch name or pr:N (skips LLM inference; pr:N resumes an existing PR)
   --base <branch>          Base branch (passed to wt switch and gh pr create)
   -a, --agent <agent>     Agent to use (required, or use #agent-name tag)
   -t, --template <name>   Prompt template: plan, implement
@@ -269,6 +269,7 @@ EXAMPLE:
 EXAMPLES:
   wt-spawn -a sonnet "fix bug"
   wt-spawn -a sonnet -t plan "add redis caching"
+  wt-spawn -a sonnet pr:123 "address review feedback"
   wt-spawn -a sonnet @prompt.txt
   wt-spawn -a sonnet - < prompt.txt
   wt-spawn "#sonnet #plan fix issue #1234"
@@ -572,8 +573,13 @@ dedupe_branch_name() {
 # Create git worktree via wt, return its path. If existed=1, switch to the
 # branch's existing worktree instead of creating a new one.
 create_worktree() {
-  local branch="$1" base="${2:-}" existed="${3:-0}"
+  local branch="$1" base="${2:-}" existed="${3:-0}" pr_number="${4:-}"
   local -a create_arg=() base_arg=()
+  if [[ -n "$pr_number" ]]; then
+    # Resume PR — wt's pr: shortcut resolves the worktree (handles fork/remote-only branches).
+    wt switch "pr:$pr_number" --format json | jq -r .path
+    return
+  fi
   if [[ "$existed" != "1" ]]; then
     create_arg=(--create)
     if [[ -n "$base" ]]; then base_arg=(--base "$base"); fi
@@ -694,7 +700,7 @@ launch_agent() {
 # Entry point: parse args, resolve description, infer branch, create worktree, launch
 main() {
   local agent="" template="" create_pr="" base="" branch="" json_output=""
-  local no_max_chars=""
+  local no_max_chars="" pr_number="" pr_url=""
   local positional_args=()
 
   while [[ $# -gt 0 ]]; do
@@ -734,6 +740,12 @@ main() {
     *)             positional_args+=("$1"); shift ;;
     esac
   done
+
+  # -b pr:N → PR resume mode (cleared from $branch so it skips branch validation)
+  if [[ -n "$branch" ]] && [[ "$branch" =~ ^pr:([0-9]+)$ ]]; then
+    pr_number="${BASH_REMATCH[1]}"
+    branch=""
+  fi
 
   # Validate explicit flag values only — "agent required" is checked below,
   # after #tag parsing, since a #agent-name tag can satisfy it instead.
@@ -790,6 +802,17 @@ main() {
   agent="${agent:-$PROMPT_TAG_AGENT}"
   template="${template:-$PROMPT_TAG_TEMPLATE}"
 
+  # First positional pr:N → PR resume mode (stripped from the prompt)
+  if [[ -z "$pr_number" ]] && [[ "$PROMPT_TAG_REST" =~ ^pr:([0-9]+)[[:space:]]*(.*)$ ]]; then
+    pr_number="${BASH_REMATCH[1]}"
+    PROMPT_TAG_REST="${BASH_REMATCH[2]}"
+  fi
+
+  if [[ -n "$branch" && -n "$pr_number" ]]; then
+    echo "Error: cannot combine -b '$branch' with pr:$pr_number" >&2
+    exit 2
+  fi
+
   if [[ -z "$agent" ]]; then
     echo "Error: -a/--agent is required (or use a #agent-name tag in the prompt)." >&2
     echo "Available agents:" >&2
@@ -832,7 +855,19 @@ $description"
 
   # Resolve branch and workspace name
   local ws_name branch_was_explicit=0
-  if [[ -n "${branch:-}" ]]; then
+  if [[ -n "$pr_number" ]]; then
+    # pr:N resume — gh supplies branch/title/url; wt's pr: shortcut handles the worktree, so no inference or --create.
+    local pr_json
+    pr_json=$(gh pr view "$pr_number" --json headRefName,title,url 2>/dev/null) || {
+      echo "Error: PR #$pr_number not found (is it in this repo?)" >&2
+      exit 1
+    }
+    branch=$(jq -r .headRefName <<<"$pr_json")
+    ws_name=$(jq -r .title <<<"$pr_json")
+    pr_url=$(jq -r .url <<<"$pr_json")
+    [[ -n "$base" ]] && echo "! --base ignored for PR resume: PR #$pr_number's branch is already set" >&2
+    [[ "$create_pr" == "1" ]] && echo "! --pr ignored for PR resume: PR #$pr_number already exists" >&2
+  elif [[ -n "${branch:-}" ]]; then
     # --branch given: skip LLM inference, validate, derive display name
     branch_was_explicit=1
     if ! git check-ref-format --branch "$branch" >/dev/null 2>&1; then
@@ -870,11 +905,14 @@ $description"
 
   # Determine whether to create a draft PR. For an existing branch, look up
   # its PR instead of assuming one exists, so --json can still report it.
-  local should_create_pr="${create_pr:-$AUTO_CREATE_DRAFT_PR}"
-  local pr_url=""
-  if [[ "$branch_existed" == "1" ]] && [[ -z "$create_pr" ]]; then
-    pr_url=$(gh pr list --head "$branch" --state open --json url -q '.[0].url' 2>/dev/null || true)
-    [[ -n "$pr_url" ]] && should_create_pr=0
+  # A pr:N resume never creates a PR — one already exists.
+  local should_create_pr=0
+  if [[ -z "$pr_number" ]]; then
+    should_create_pr="${create_pr:-$AUTO_CREATE_DRAFT_PR}"
+    if [[ "$branch_existed" == "1" ]] && [[ -z "$create_pr" ]]; then
+      pr_url=$(gh pr list --head "$branch" --state open --json url -q '.[0].url' 2>/dev/null || true)
+      [[ -n "$pr_url" ]] && should_create_pr=0
+    fi
   fi
   local pr_title="" pr_body=""
   if [[ "$should_create_pr" == "1" ]]; then
@@ -884,13 +922,15 @@ $description"
 
   # Create worktree
   echo "" >&2
-  if [[ "$branch_existed" == "1" ]]; then
+  if [[ -n "$pr_number" ]]; then
+    echo "=== Switching to worktree for PR #$pr_number..." >&2
+  elif [[ "$branch_existed" == "1" ]]; then
     echo "=== Reusing worktree for existing branch..." >&2
   else
     echo "=== Creating worktree..." >&2
   fi
   local worktree_path
-  worktree_path=$(create_worktree "$branch" "${base:-}" "$branch_existed")
+  worktree_path=$(create_worktree "$branch" "${base:-}" "$branch_existed" "${pr_number:-}")
 
   # Create draft PR if enabled (never blocks agent launch)
   if [[ "$should_create_pr" == "1" ]]; then

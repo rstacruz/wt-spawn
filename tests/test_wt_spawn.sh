@@ -1158,6 +1158,129 @@ test_existing_branch_explicit_pr_forces_creation_without_bootstrap_commit() {
   assert_not_called "commit --allow-empty" "no bootstrap commit on an existing branch"
 }
 
+# Shared mocks for pr:N resume tests (gh pr view → wt switch → agent launch)
+pr_mocks() {
+  wt() { log_call "wt" "$@"; printf '{"path":"%s"}\n' "$FAKE_WT"; }
+  gh() {
+    log_call "gh" "$@"
+    if [[ "$*" == *"pr view"* ]]; then
+      echo '{"headRefName":"feat/redis-cache","title":"Add redis cache","url":"https://github.com/rstacruz/wt-spawn/pull/13"}'
+    fi
+  }
+  claude() { log_call "claude" "$@"; }
+  herdr() {
+    log_call "herdr" "$@"
+    if [[ "$*" == *"workspace create"* ]]; then
+      echo '{"result":{"root_pane":{"pane_id":"pane-99"}}}'
+    fi
+  }
+}
+
+test_pr_positional_resumes_existing_pr() {
+  pr_mocks
+  (
+    unset HERDR_ENV
+    main -a sonnet pr:2 "fix stuff"
+  )
+
+  assert_called "gh pr view 2 --json headRefName,title,url" "PR metadata looked up via gh"
+  assert_called "wt switch pr:2" "wt's pr: shortcut used"
+  assert_not_called "--create" "no new branch for a PR resume"
+  assert_not_called "pr create" "no duplicate PR created"
+  assert_not_called "pi " "no branch inference for a PR resume"
+  assert_called "claude --model sonnet fix stuff" "agent launched with pr: stripped from prompt"
+}
+
+test_pr_via_branch_flag_resumes_existing_pr() {
+  pr_mocks
+  (
+    unset HERDR_ENV
+    main -a sonnet -b pr:2 "fix stuff"
+  )
+
+  # Same resume flow as positional; only the -b strip path differs
+  assert_called "gh pr view 2 --json headRefName,title,url" "-b pr:N resolved"
+  assert_called "wt switch pr:2" "wt's pr: shortcut used"
+  assert_not_called "--create" "no new branch for a PR resume"
+}
+
+test_pr_with_hashtag_agent_strips_pr_from_prompt() {
+  pr_mocks
+  (
+    unset HERDR_ENV
+    main "#sonnet pr:2 fix stuff"
+  )
+
+  assert_called "gh pr view 2 --json headRefName,title,url" "pr: stripped after hashtag parsing"
+  assert_called "claude --model sonnet fix stuff" "hashtag agent resolved, pr: stripped from prompt"
+}
+
+test_pr_with_template_prepends_after_strip() {
+  pr_mocks
+  (
+    unset HERDR_ENV
+    main -a sonnet -t plan pr:2 "fix stuff"
+  )
+
+  assert_called "Create a plan. Details:" "template prepended after pr: strip"
+  assert_called "fix stuff" "prompt body kept"
+}
+
+test_pr_json_emits_existing_pr_url() {
+  pr_mocks
+
+  local output
+  output=$(main --json -a sonnet pr:2 "fix stuff" 2>/dev/null)
+  assertEquals '{"branch":"feat/redis-cache","pr":"https://github.com/rstacruz/wt-spawn/pull/13"}' "$output"
+}
+
+test_pr_not_found_aborts() {
+  gh() {
+    log_call "gh" "$@"
+    return 1
+  }
+
+  local status=0
+  ( main -a sonnet pr:999 "fix stuff" ) 2>/dev/null || status=$?
+  assertEquals "missing PR aborts" 1 "$status"
+  assert_not_called "wt switch" "no worktree switch when PR lookup fails"
+}
+
+test_pr_conflicts_with_branch_flag() {
+  local status=0
+  ( main -a sonnet -b feat/other pr:2 "fix stuff" ) 2>/dev/null || status=$?
+  assertEquals "-b + positional pr:N rejected" 2 "$status"
+}
+
+test_pr_non_numeric_branch_value_rejected() {
+  # -b pr:abc is not a PR number — falls through to normal branch validation
+  git() {
+    log_call "git" "$@"
+    if [[ "$*" == *"check-ref-format"* ]]; then
+      return 1
+    fi
+    return 0
+  }
+  local status=0
+  ( main -a sonnet -b pr:abc "fix stuff" ) 2>/dev/null || status=$?
+  assertEquals "non-numeric pr: rejected as invalid branch" 1 "$status"
+}
+
+test_pr_ignores_base_and_pr_flags() {
+  pr_mocks
+
+  local err
+  err=$(main -a sonnet -b pr:2 --base main --pr "fix stuff" 2>&1 >/dev/null)
+  grep -q -- "--base ignored for PR resume" <<<"$err" || fail "--base should warn and be ignored"
+  grep -q -- "--pr ignored for PR resume" <<<"$err" || fail "--pr should warn and be ignored"
+  assert_called "wt switch pr:2" "pr: shortcut used"
+  assert_not_called "--base main" "base not passed to wt switch"
+
+  # --no-pr needs no warning — the behavior already matches (no PR created)
+  err=$(main -a sonnet -b pr:2 --no-pr "fix stuff" 2>&1 >/dev/null)
+  ! grep -q -- "--pr ignored" <<<"$err" || fail "--no-pr must not warn about --pr"
+}
+
 test_inferred_branch_collision_gets_suffixed() {
   # An inferred name colliding with an existing branch must be suffixed
   # (-2, -3, ...) rather than treated as reuse or left to fail against wt.
@@ -1340,6 +1463,7 @@ test_help_omits_p_flag() {
 
   # New flags present
   grep -q -- '-b, --branch' <<<"$output" || fail "show_help must list -b/--branch"
+  grep -q -- 'pr:N' <<<"$output" || fail "show_help must document pr:N"
   grep -q -- '--base' <<<"$output" || fail "show_help must list --base (long only)"
   # --base must NOT have a short flag
   ! grep -q -- '-b, --base' <<<"$output" || fail "show_help must not list -b as --base short flag"
